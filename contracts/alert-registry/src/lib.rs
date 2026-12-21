@@ -2684,15 +2684,18 @@ impl AlertRegistry {
     /// per-owner alert limit.
     /// Returns [`ContractError::Paused`] while the contract is paused.
     ///
-    /// The recipient does not inherit the previous owner's tags, snooze, or
-    /// expiry (#576): all three are reset (tags cleared, snooze lifted,
-    /// expiry removed) as part of accepting the transfer, so the recipient
-    /// starts from the same defaults a freshly registered alert would have.
+    /// The recipient does not inherit the previous owner's tags, snooze,
+    /// expiry (#576), or any staged webhook rotation (#715): all four are
+    /// reset (tags cleared, snooze lifted, expiry removed, pending webhook
+    /// hash and proposal ledger dropped) as part of accepting the transfer,
+    /// so the recipient starts from the same defaults a freshly registered
+    /// alert would have.
     ///
     /// # Events
     /// Emits `(Symbol("alert"), Symbol("transfer"))` with data
     /// `(version: u32, id: u64, old_owner: Address, new_owner: Address,
-    /// tags_cleared: u32, snooze_cleared: bool, expiry_cleared: bool)`.
+    /// tags_cleared: u32, snooze_cleared: bool, expiry_cleared: bool,
+    /// pending_webhook_cleared: bool)`.
     pub fn accept_alert_transfer(
         env: Env,
         new_owner: Address,
@@ -2729,6 +2732,20 @@ impl AlertRegistry {
             Self::adjust_owner_active_count(&env, &old_owner, -1);
             Self::adjust_owner_active_count(&env, &new_owner, 1);
         }
+        // Drop any staged webhook rotation from the previous owner so the
+        // recipient cannot confirm an endpoint they never proposed (#715).
+        let had_pending_hash = config.pending_webhook_hash.take().is_some();
+        let had_proposal_ledger = env
+            .storage()
+            .persistent()
+            .has(&DataKey::WebhookProposalLedger(config_id));
+        if had_proposal_ledger {
+            env.storage()
+                .persistent()
+                .remove(&DataKey::WebhookProposalLedger(config_id));
+        }
+        let pending_webhook_cleared = had_pending_hash || had_proposal_ledger;
+
         Self::persist_alert(&env, config_id, &config);
 
         // The recipient starts clean: the previous owner's tags, snooze, and
@@ -2756,6 +2773,7 @@ impl AlertRegistry {
                 tags_cleared,
                 snooze_cleared,
                 expiry_cleared,
+                pending_webhook_cleared,
             ),
         );
         Ok(())
@@ -4654,8 +4672,9 @@ impl AlertRegistry {
 
     /// Extend the TTL of an alert and of every entry it depends on to `ttl`
     /// ledgers: [`DataKey::Alert`], [`DataKey::AlertActive`], the owner's
-    /// [`DataKey::OwnerIndex`] and [`DataKey::OwnerLiveCount`], and the
-    /// target's [`DataKey::ContractIndex`].
+    /// [`DataKey::OwnerIndex`] and [`DataKey::OwnerLiveCount`], the
+    /// target's [`DataKey::ContractIndex`], side keys when present, and each
+    /// related [`DataKey::TagIndex`] entry.
     ///
     /// The owner counter is only extended when present: it may still sit
     /// under its pre-rename key (migrated lazily by `owner_live_count`) or
@@ -4701,21 +4720,16 @@ impl AlertRegistry {
             if storage.has(&side_key) {
                 storage.extend_ttl(&side_key, ttl, ttl);
             }
-        let expiry_key = DataKey::AlertExpiry(config_id);
-        if storage.has(&expiry_key) {
-            storage.extend_ttl(&expiry_key, ttl, ttl);
         }
-        let tags_key = DataKey::AlertTags(config_id);
-        if storage.has(&tags_key) {
-            storage.extend_ttl(&tags_key, ttl, ttl);
-        }
-        let snooze_key = DataKey::SnoozeUntil(config_id);
-        if storage.has(&snooze_key) {
-            storage.extend_ttl(&snooze_key, ttl, ttl);
-        }
-        let webhook_key = DataKey::WebhookProposalLedger(config_id);
-        if storage.has(&webhook_key) {
-            storage.extend_ttl(&webhook_key, ttl, ttl);
+        // Keep each related TagIndex alive alongside AlertTags so tag search
+        // stays valid while tagged alerts are live (#714).
+        if let Some(tags) = storage.get::<_, Vec<String>>(&DataKey::AlertTags(config_id)) {
+            for i in 0..tags.len() {
+                let tag_key = DataKey::TagIndex(tags.get(i).unwrap());
+                if storage.has(&tag_key) {
+                    storage.extend_ttl(&tag_key, ttl, ttl);
+                }
+            }
         }
     }
 

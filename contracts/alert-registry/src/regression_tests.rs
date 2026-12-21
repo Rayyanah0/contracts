@@ -2397,3 +2397,166 @@ fn test_regression_remove_from_contract_index_keeps_count_when_id_absent() {
         "live count must not drift when the ID was absent"
     );
 }
+
+/// Regression test for #714: `touch_alert` must extend each related
+/// `DataKey::TagIndex` entry on both `renew_alert_ttl` and `bump_alert`, so
+/// tag search keeps working as ledgers advance while tagged alerts are live.
+#[test]
+fn test_regression_touch_alert_extends_tag_index_on_renew_and_bump() {
+    use soroban_sdk::testutils::storage::Persistent as _;
+
+    let (env, _admin, client) = setup();
+    let owner = Address::generate(&env);
+    let target = Address::generate(&env);
+    let id = client.register_alert(
+        &owner,
+        &target,
+        &str(&env, "Tagged"),
+        &hash64(&env),
+        &vec![&env, str(&env, "rule:transfer")],
+    );
+
+    let prod = str(&env, "prod");
+    let treasury = str(&env, "treasury");
+    client.set_alert_tags(&owner, &id, &vec![&env, prod.clone(), treasury.clone()]);
+
+    let tag_ttl = |tag: &String| -> u32 {
+        env.as_contract(&client.address, || {
+            env.storage()
+                .persistent()
+                .get_ttl(&crate::DataKey::TagIndex(tag.clone()))
+        })
+    };
+
+    assert_eq!(tag_ttl(&prod), crate::DEFAULT_TTL);
+    assert_eq!(tag_ttl(&treasury), crate::DEFAULT_TTL);
+
+    // Advance ledgers and renew: both TagIndex entries must return to DEFAULT_TTL.
+    env.ledger().with_mut(|li| li.sequence_number += 5_000);
+    assert_eq!(tag_ttl(&prod), crate::DEFAULT_TTL - 5_000);
+    assert_eq!(tag_ttl(&treasury), crate::DEFAULT_TTL - 5_000);
+
+    client.renew_alert_ttl(&owner, &id);
+    assert_eq!(tag_ttl(&prod), crate::DEFAULT_TTL);
+    assert_eq!(tag_ttl(&treasury), crate::DEFAULT_TTL);
+    assert_eq!(client.get_alert_ids_by_tag(&prod), vec![&env, id]);
+    assert_eq!(client.get_alert_ids_by_tag(&treasury), vec![&env, id]);
+
+    // Advance ledgers and bump: both TagIndex entries must extend to the bumped TTL.
+    env.ledger().with_mut(|li| li.sequence_number += 1_000);
+    let bumped_ttl = 120_960u32;
+    client.bump_alert(&id, &bumped_ttl);
+    assert_eq!(tag_ttl(&prod), bumped_ttl);
+    assert_eq!(tag_ttl(&treasury), bumped_ttl);
+
+    // Advance past the original DEFAULT_TTL: tag queries must still return the alert.
+    env.ledger()
+        .with_mut(|li| li.sequence_number += crate::DEFAULT_TTL + 100);
+    assert_eq!(client.get_alert_ids_by_tag(&prod), vec![&env, id]);
+    assert_eq!(client.get_alert_ids_by_tag(&treasury), vec![&env, id]);
+}
+
+/// Regression test for #715: accepting an alert transfer must drop any staged
+/// webhook hash and `WebhookProposalLedger`, report `pending_webhook_cleared`
+/// in the `alert.transfer` event, and reject a subsequent `confirm_webhook`.
+#[test]
+fn test_regression_accept_alert_transfer_clears_pending_webhook() {
+    let (env, _admin, client) = setup();
+    let owner = Address::generate(&env);
+    let new_owner = Address::generate(&env);
+    let target = Address::generate(&env);
+    let orig_hash = hash64c(&env, 'a');
+    let staged_hash = hash64c(&env, 'b');
+
+    let id = client.register_alert(
+        &owner,
+        &target,
+        &str(&env, "Webhook Transfer"),
+        &orig_hash,
+        &vec![&env, str(&env, "rule:transfer")],
+    );
+
+    // Stage a webhook rotation as the original owner.
+    client.propose_webhook(&owner, &id, &staged_hash);
+    assert_eq!(
+        client
+            .get_alert(&owner, &id)
+            .unwrap()
+            .pending_webhook_hash,
+        Some(staged_hash)
+    );
+    let has_proposal_ledger = || {
+        env.as_contract(&client.address, || {
+            env.storage()
+                .persistent()
+                .has(&crate::DataKey::WebhookProposalLedger(id))
+        })
+    };
+    assert!(has_proposal_ledger());
+
+    // Transfer ownership to new_owner.
+    client.propose_alert_transfer(&owner, &id, &new_owner);
+    client.accept_alert_transfer(&new_owner, &id);
+
+    // Event must report pending_webhook_cleared = true.
+    let events = env.events().all();
+    let (_, _, data) = events
+        .iter()
+        .rev()
+        .find(|(_, topics, _)| {
+            topics.len() == 2
+                && Symbol::from_val(&env, &topics.get(0).unwrap()) == symbol_short!("alert")
+                && Symbol::from_val(&env, &topics.get(1).unwrap()) == symbol_short!("transfer")
+        })
+        .expect("alert.transfer event must be emitted");
+    let (
+        version,
+        event_id,
+        old_owner,
+        emitted_new_owner,
+        tags_cleared,
+        snooze_cleared,
+        expiry_cleared,
+        pending_webhook_cleared,
+    ): (u32, u64, Address, Address, u32, bool, bool, bool) = FromVal::from_val(&env, &data);
+    assert_eq!(version, crate::EVENT_SCHEMA_VERSION);
+    assert_eq!(event_id, id);
+    assert_eq!(old_owner, owner);
+    assert_eq!(emitted_new_owner, new_owner);
+    assert_eq!(tags_cleared, 0);
+    assert!(!snooze_cleared);
+    assert!(!expiry_cleared);
+    assert!(pending_webhook_cleared);
+
+    // Staged hash and proposal ledger must be gone; live hash stays unchanged.
+    let cfg = client.get_alert(&new_owner, &id).unwrap();
+    assert_eq!(cfg.webhook_hash, orig_hash);
+    assert!(cfg.pending_webhook_hash.is_none());
+    assert!(!has_proposal_ledger());
+
+    // Confirming as the new owner must fail with NoPendingWebhook.
+    assert_eq!(
+        client
+            .try_confirm_webhook(&new_owner, &id)
+            .unwrap_err()
+            .unwrap(),
+        ContractError::NoPendingWebhook
+    );
+
+    // Transferring back without a staged webhook reports pending_webhook_cleared = false.
+    client.propose_alert_transfer(&new_owner, &id, &owner);
+    client.accept_alert_transfer(&owner, &id);
+    let events = env.events().all();
+    let (_, _, data) = events
+        .iter()
+        .rev()
+        .find(|(_, topics, _)| {
+            topics.len() == 2
+                && Symbol::from_val(&env, &topics.get(0).unwrap()) == symbol_short!("alert")
+                && Symbol::from_val(&env, &topics.get(1).unwrap()) == symbol_short!("transfer")
+        })
+        .expect("alert.transfer event must be emitted");
+    let (_, _, _, _, _, _, _, cleared_again): (u32, u64, Address, Address, u32, bool, bool, bool) =
+        FromVal::from_val(&env, &data);
+    assert!(!cleared_again);
+}

@@ -328,7 +328,7 @@ Emitted when the recipient accepts a transfer and becomes the alert's owner.
 |---|---|
 | Topic 0 | `Symbol("alert")` |
 | Topic 1 | `Symbol("transfer")` |
-| Data | `(id: u64, old_owner: Address, new_owner: Address)` |
+| Data | `(version: u32, id: u64, old_owner: Address, new_owner: Address, tags_cleared: u32, snooze_cleared: bool, expiry_cleared: bool, pending_webhook_cleared: bool)` |
 
 **Status:** ✅ implemented (`accept_alert_transfer`; previously the single-step `transfer_alert_ownership`)
 
